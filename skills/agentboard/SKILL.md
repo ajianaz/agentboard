@@ -86,6 +86,26 @@ curl -X PATCH -H "Authorization: Bearer $KEY" -H "Content-Type: application/json
   "http://127.0.0.1:8765/api/tasks/{id}" -d '{"status":"review","comment":"Ready"}'
 ```
 
+## Comments with Images
+
+Owners often explain feedback with a screenshot. When you read comments
+(`GET /api/tasks/{id}` or `/api/tasks/{id}/comments`), check each comment's
+`attachments` list and **look at every image before acting**:
+
+- Same machine: open `attachment["path"]` directly (image-capable Read tool).
+- Over HTTP: `GET /api/attachments/{att_id}?format=base64` → `{mime, data_base64}` for a vision model,
+  or plain `GET /api/attachments/{att_id}` for the bytes.
+
+To attach your own image (render, screenshot, chart) to a comment:
+
+```bash
+curl -X POST -H "Authorization: Bearer $KEY" -H "X-Actor: YOUR_ID" -H "Content-Type: application/json" \
+  "http://127.0.0.1:8765/api/tasks/{id}/comments" \
+  -d '{"content":"Frame 3 after fix","images":[{"filename":"frame3.png","data_base64":"<base64>"}]}'
+```
+
+PNG / JPEG / GIF / WebP, max 7 MB each, 10 per comment. Details: `references/api_reference.md` → Attachments.
+
 ## HITL Task Lifecycle
 
 ```

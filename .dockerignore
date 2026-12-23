@@ -17,3 +17,8 @@ agentboard.db-shm
 __pycache__
 *.pyc
 .pytest_cache
+public_url.txt
+uploads/
+*.db
+*.db-*
+*.db.bak

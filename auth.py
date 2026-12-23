@@ -106,14 +106,14 @@ def _ensure_db_key():
     return raw_key  # return raw key so it can be displayed to user
 
 
-def validate_key_against_db(raw_key: str) -> tuple:
+def resolve_key_against_db(raw_key: str) -> tuple:
     """Check a raw key against all active keys in the database.
 
     Supports grace period — keys recently deactivated still work
     until their grace_until timestamp passes.
 
     Returns:
-        (is_valid: bool, key_id: str|None)
+        (is_valid: bool, key_id: str|None, agent: str)
     """
     key_hash = hash_key(raw_key)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -121,7 +121,7 @@ def validate_key_against_db(raw_key: str) -> tuple:
 
     # Check active keys
     row = conn.execute(
-        """SELECT id FROM api_keys
+        """SELECT id, agent FROM api_keys
            WHERE key_hash = ? AND is_active = 1""",
         (key_hash,),
     ).fetchone()
@@ -133,12 +133,14 @@ def validate_key_against_db(raw_key: str) -> tuple:
             (now, row["id"]),
         )
         conn.commit()
+        agent = (row["agent"] or "").strip().lower()
+        key_id = row["id"]
         conn.close()
-        return True, row["id"]
+        return True, key_id, agent
 
     # Check grace period keys
     row = conn.execute(
-        """SELECT id FROM api_keys
+        """SELECT id, agent FROM api_keys
            WHERE key_hash = ? AND is_active = 0
            AND grace_until IS NOT NULL AND grace_until > ?""",
         (key_hash, now),
@@ -146,9 +148,19 @@ def validate_key_against_db(raw_key: str) -> tuple:
 
     conn.close()
     if row:
-        return True, row["id"]
+        return True, row["id"], (row["agent"] or "").strip().lower()
 
-    return False, None
+    return False, None, ""
+
+
+def validate_key_against_db(raw_key: str) -> tuple:
+    """Check a raw key against all active keys in the database.
+
+    Returns:
+        (is_valid: bool, key_id: str|None)
+    """
+    is_valid, key_id, _ = resolve_key_against_db(raw_key)
+    return is_valid, key_id
 
 
 def validate_key(raw_key: str, stored_hash: str) -> bool:
@@ -177,19 +189,29 @@ def check_auth(headers: dict, stored_hash: str) -> bool:
     return False
 
 
+def resolve_auth_multi(headers: dict) -> tuple:
+    """Check auth using the multi-key database path and resolve bound agent.
+
+    Returns:
+        (is_valid: bool, key_id: str|None, agent: str)
+    """
+    auth_header = headers.get("authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return False, None, ""
+    token = auth_header[7:]
+    if len(token) > 1024:
+        return False, None, ""
+    return resolve_key_against_db(token)
+
+
 def check_auth_multi(headers: dict) -> tuple:
     """Check auth using the multi-key database path.
 
     Returns:
         (is_valid: bool, key_id: str|None)
     """
-    auth_header = headers.get("authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return False, None
-    token = auth_header[7:]
-    if len(token) > 1024:
-        return False, None
-    return validate_key_against_db(token)
+    is_valid, key_id, _ = resolve_auth_multi(headers)
+    return is_valid, key_id
 
 
 def has_db_keys() -> bool:

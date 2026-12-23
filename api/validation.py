@@ -6,6 +6,7 @@ to ensure consistent input handling across all endpoints.
 
 from typing import Any
 import json
+import re
 
 # ---------------------------------------------------------------------------
 # Valid enum sets — match the system's actual values (not arbitrary subsets)
@@ -15,6 +16,86 @@ VALID_STATUSES = frozenset({
     "todo", "proposed", "in_progress", "review", "done",
     "rejected", "repurposed",
 })
+
+# ---------------------------------------------------------------------------
+# Workflow stages (per-project task statuses)
+# ---------------------------------------------------------------------------
+# Each project stores its board columns in projects.statuses as a JSON list of
+# {"key", "label", "color", "approval"}. Task status must be one of the
+# project's stage keys, or one of SYSTEM_STATUSES which are always accepted:
+#   proposed — HITL proposal entry point
+#   rejected — HITL rejection (not shown as a column)
+#   done     — completion; KPI and stats count status = 'done'
+
+SYSTEM_STATUSES = frozenset({"proposed", "rejected", "done"})
+REQUIRED_STAGES = ("proposed", "done")  # enforced by the settings UI
+MAX_STAGES = 20
+STAGE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,39}$")
+STAGE_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+DEFAULT_STAGES = [
+    {"key": "proposed", "label": "Proposed", "color": "#f59e0b", "approval": True},
+    {"key": "todo", "label": "To Do", "color": "#6b7280", "approval": False},
+    {"key": "in_progress", "label": "In Progress", "color": "#3b82f6", "approval": False},
+    {"key": "review", "label": "Review", "color": "#8b5cf6", "approval": True},
+    {"key": "done", "label": "Done", "color": "#22c55e", "approval": False},
+]
+
+
+def parse_stages(raw: Any) -> list[dict]:
+    """Return a project's stages list from the DB value (JSON string or list)."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            raw = None
+    if not isinstance(raw, list) or not raw:
+        return [dict(s) for s in DEFAULT_STAGES]
+    return [s for s in raw if isinstance(s, dict) and s.get("key")]
+
+
+def allowed_statuses(stages: list[dict]) -> set[str]:
+    """Statuses a task in a project with these stages may take."""
+    return {str(s["key"]) for s in stages} | SYSTEM_STATUSES
+
+
+def default_status(stages: list[dict]) -> str:
+    """Status for a new task created without an explicit status."""
+    keys = [str(s["key"]) for s in stages]
+    if "todo" in keys:
+        return "todo"
+    for k in keys:
+        if k not in ("proposed", "rejected"):
+            return k
+    return "proposed"
+
+
+def validate_stages(value: Any) -> tuple[list[dict] | None, str | None]:
+    """Validate and normalise a stages list. Returns (stages, error)."""
+    if not isinstance(value, list) or not value:
+        return None, "statuses must be a non-empty list"
+    if len(value) > MAX_STAGES:
+        return None, f"statuses cannot have more than {MAX_STAGES} stages"
+    cleaned, seen = [], set()
+    for i, st in enumerate(value):
+        if not isinstance(st, dict):
+            return None, f"statuses[{i}] must be an object"
+        key = str(st.get("key") or "").strip().lower()
+        if not STAGE_KEY_RE.match(key):
+            return None, f"statuses[{i}].key '{key}' must be lowercase letters, digits or underscores (max 40)"
+        if key == "rejected":
+            return None, "'rejected' is a system status and cannot be a stage"
+        if key in seen:
+            return None, f"Duplicate stage key '{key}'"
+        seen.add(key)
+        label = str(st.get("label") or key.replace("_", " ").title()).strip()[:50]
+        color = str(st.get("color") or "#6b7280").strip()
+        if not STAGE_COLOR_RE.match(color):
+            return None, f"statuses[{i}].color must be a hex color like #3b82f6"
+        cleaned.append({"key": key, "label": label, "color": color,
+                        "approval": bool(st.get("approval", False))})
+    return cleaned, None
+
 
 VALID_PRIORITIES = frozenset({
     "none", "low", "medium", "high", "critical",

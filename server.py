@@ -13,6 +13,7 @@ Usage:
 
 import json
 import os
+import re
 import queue
 import sys
 import traceback
@@ -25,11 +26,13 @@ VERSION = "0.7.0"
 # Local imports
 from config import get_config
 from db import get_db
-from auth import get_or_create_api_key, hash_key, check_auth, check_auth_multi, has_db_keys, _ensure_db_key
+from auth import get_or_create_api_key, hash_key, check_auth, check_auth_multi, resolve_auth_multi, has_db_keys, _ensure_db_key
 from kpi_engine import KPIEngine
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
+_MEDIA_ROUTE_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]+)/media$")
+_ATTACHMENT_ROUTE_RE = re.compile(r"^/api/attachments/([A-Za-z0-9_-]+)$")
 
 # Lazy-loaded API router (may not exist yet during early development)
 _api_router = None
@@ -144,10 +147,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if any(path == p or path.startswith(p + "/") for p in public_routes):
                     needs_auth = False
 
+        # Strip any client-spoofed internal auth headers
+        for _hdr in ("x-auth-valid", "x-auth-agent"):
+            if _hdr in self.headers:
+                del self.headers[_hdr]
+
+        key_agent = ""
         if needs_auth:
             # Try multi-key auth first (schema v3), fallback to legacy single-key
             if has_db_keys():
-                valid, _ = check_auth_multi(self.headers)
+                valid, _, key_agent = resolve_auth_multi(self.headers)
                 if not valid:
                     self._json_response(
                         {"error": "Unauthorized", "code": "UNAUTHORIZED"}, 401
@@ -169,11 +178,30 @@ class RequestHandler(BaseHTTPRequestHandler):
             # For public routes, still validate auth if provided —
             # handlers use x-auth-valid to decide visibility (e.g. hidden discussions)
             if has_db_keys():
-                valid, _ = check_auth_multi(self.headers)
+                valid, _, key_agent = resolve_auth_multi(self.headers)
             else:
                 api_key_hash = hash_key(get_or_create_api_key())
                 valid = check_auth(self.headers, api_key_hash)
             self.headers["x-auth-valid"] = "true" if valid else "false"
+
+        self.headers["x-auth-agent"] = key_agent
+        # If the API key is bound to a specific non-owner agent, lock x-actor
+        # so the agent always posts/acts under its own identity (never falls back to "owner").
+        if key_agent and key_agent != "owner":
+            if "x-actor" in self.headers:
+                del self.headers["x-actor"]
+            self.headers["x-actor"] = key_agent
+
+        # Local media referenced by a task (video/audio/image, streamed with Range)
+        if method == "GET":
+            m = _MEDIA_ROUTE_RE.match(path)
+            if m:
+                self._handle_media(m.group(1), query)
+                return
+            m = _ATTACHMENT_ROUTE_RE.match(path)
+            if m:
+                self._handle_attachment(m.group(1), query)
+                return
 
         # API routes
         self._handle_api(method, path, query)
@@ -219,6 +247,100 @@ class RequestHandler(BaseHTTPRequestHandler):
             status, data = result
             self._json_response(data, status)
 
+    def _handle_attachment(self, att_id: str, query: dict):
+        """Serve an uploaded image (raw bytes, or JSON base64 with ?format=base64)."""
+        from api.attachments import resolve_attachment, attachment_to_dict
+        authed = self.headers.get("x-auth-valid") == "true"
+        row, filepath, status, err = resolve_attachment(att_id, authed)
+        if not row:
+            self._json_response({"error": err, "code": "NOT_FOUND"}, status)
+            return
+        data = filepath.read_bytes()
+        if (query.get("format") or [""])[0] == "base64":
+            import base64
+            info = attachment_to_dict(row, authed)
+            info["data_base64"] = base64.b64encode(data).decode("ascii")
+            self._json_response(info, 200)
+            return
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", row["mime"])
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'")
+        disp = "attachment" if (query.get("download") or [""])[0] else "inline"
+        from urllib.parse import quote as _q
+        ascii_name = row["filename"].encode("ascii", "replace").decode("ascii").replace('"', "")
+        self.send_header("Content-Disposition",
+                         f"{disp}; filename=\"{ascii_name}\"; filename*=UTF-8''{_q(row['filename'])}")
+        self.send_header("Cache-Control", "private, max-age=86400, immutable")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _handle_media(self, task_id: str, query: dict):
+        """Serve a local audio/video/image file mentioned in a task, honouring Range requests."""
+        try:
+            from api.media import resolve_task_media, media_type, media_kind
+        except ImportError:
+            self._json_response({"error": "Not found", "code": "NOT_FOUND"}, 404)
+            return
+        raw = (query.get("path") or [""])[0]
+        authed = self.headers.get("x-auth-valid") == "true"
+        filepath, status, err = resolve_task_media(task_id, raw, authed)
+        if not filepath:
+            self._json_response({"error": err, "code": "NOT_FOUND" if status == 404 else "VALIDATION_ERROR"}, status)
+            return
+
+        size = filepath.stat().st_size
+        start, end = 0, size - 1
+        partial = False
+        rng = self.headers.get("Range", "")
+        m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+            else:  # suffix range: last N bytes
+                start = max(0, size - int(m.group(2)))
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            partial = True
+
+        length = end - start + 1
+        self.send_response(206 if partial else 200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", media_type(filepath))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if media_kind(filepath) == "image":
+            # An SVG opened in its own tab must not run script in the board's origin.
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "private, max-age=60")
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with open(filepath, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # player seeked or closed — normal
+
     def _read_body(self) -> bytes:
         """Read the request body based on Content-Length header."""
         MAX_BODY_SIZE = 10 * 1024 * 1024  # 10MB
@@ -251,15 +373,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json_response({"error": "Not found", "code": "NOT_FOUND"}, 404)
             return
 
+        st = filepath.stat()
+        etag = f'"{VERSION}-{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, no-cache")
+            self.end_headers()
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", content_type)
-        # HTML files: short cache (2 min) — SPA updates frequent during dev
-        # Other assets: cache for 15 minutes
-        if filepath.suffix == ".html":
-            self.send_header("Cache-Control", "public, max-age=120, must-revalidate")
-            self.send_header("ETag", f'"{VERSION}"')
-        else:
-            self.send_header("Cache-Control", "public, max-age=900")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "public, no-cache")
         self.end_headers()
         self.wfile.write(filepath.read_bytes())
 
@@ -436,7 +562,7 @@ def main():
                 if changed:
                     import sys
                     print(f"\n[reload] Source changed, restarting...")
-                    os.execv(sys.executable, sys.argv)
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
             except Exception:
                 pass  # ignore errors during shutdown
 

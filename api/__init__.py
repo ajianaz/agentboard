@@ -103,7 +103,7 @@ def is_authenticated(headers: dict) -> bool:
 _ROUTE_MODULES = [
     "projects", "tasks", "pages", "agents", "comments", "activity", "search", "export",
     "auth_keys", "analytics", "discussions", "public_stats", "webhook_task", "messages",
-    "plans",
+    "plans", "media", "attachments",
 ]
 for _mod_name in _ROUTE_MODULES:
     try:

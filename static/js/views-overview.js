@@ -7,6 +7,7 @@ async function renderOverview(app){
   ]);
   if(!stats){app.innerHTML='';return}
   const tasks=tasksData?.tasks||[];
+  if(projData?.projects?.length)S.projects=projData.projects;
   const projects=projData?.projects||[];
   // Stats bar
   let h=`<div class="stats-bar">`;
@@ -33,18 +34,19 @@ async function renderOverview(app){
   if(!projects.length)h+=`<div class="empty"><div class="empty-icon">📋</div><h3>No projects yet</h3><p>Create your first project to get started</p></div>`;
   h+=`</div>`;
   // Attention queue
-  const attn=tasks.filter(t=>t.status==='proposed'||t.status==='review');
+  const gateOf=t=>{const st=stagesForProjectId(t.project_id);const g=st.find(x=>x.key===t.status);return g&&isApprovalStage(g)?{stages:st,stage:g}:null};
+  const attn=tasks.filter(t=>gateOf(t));
   if(attn.length){
     h+=`<div class="attn-section"><div class="attn-title">⚠️ Needs Attention (${attn.length})</div>`;
     attn.forEach(t=>{
-      const color=t.status==='proposed'?'var(--warn)':'var(--rev)';
-      const label=t.status==='proposed'?'Awaiting approval':'In review';
+      const{stages,stage}=gateOf(t);
+      const label=t.status==='proposed'?'Awaiting approval':esc(stage.label||t.status);
+      const next=approvalTargets(stages,t.status).approve;
       h+=`<div class="attn-item" onclick="loadAndOpenTask('${t.id}')">
-        <div class="attn-dot" style="background:${color}"></div>
+        <div class="attn-dot" style="background:${stage.color||'var(--warn)'}"></div>
         <div class="attn-info"><div class="title">${esc(t.title)}</div><div class="sub">${esc(t.project_name||'')} · ${label}</div></div>
         <div class="attn-actions">
-          ${isAuthenticated()&&t.status==='proposed'?`<button class="btn btn-ok btn-sm" onclick="event.stopPropagation();quickHitl('${t.id}','todo')">✓</button>`:''}
-          ${isAuthenticated()&&t.status==='review'?`<button class="btn btn-ok btn-sm" onclick="event.stopPropagation();quickHitl('${t.id}','done')">✓</button>`:''}
+          ${isAuthenticated()?`<button class="btn btn-ok btn-sm" title="Approve → ${esc(stageInfo(stages,next).label)}" onclick="event.stopPropagation();quickHitl('${t.id}','${next}')">✓</button>`+(t.status==='proposed'?`<button class="btn btn-d btn-sm" title="Reject idea" onclick="event.stopPropagation();rejectTask('${t.id}')">✕</button>`:''):''}
         </div>
       </div>`;
     });
@@ -87,7 +89,7 @@ async function renderInbox(app){
   } else {
     msgs.forEach(m=>{
       const unreadCls=m.is_read?'':' unread';
-      const timeAgo=new Date(m.created_at).toLocaleString();
+      const timeAgo=(parseTs(m.created_at)||new Date(m.created_at)).toLocaleString();
       h+=`<div class="msg-item${unreadCls}" onclick="openMessage('${m.id}')">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <span class="msg-subject">${esc(m.subject||'No subject')}</span>

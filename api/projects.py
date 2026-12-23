@@ -15,7 +15,7 @@ Endpoints:
 import json
 from db import get_db, gen_id, slugify
 from api import router, is_authenticated
-from api.validation import validate_title, validate_text, validate_enum, MAX_TITLE_LENGTH, MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, VALID_VISIBILITIES
+from api.validation import validate_title, validate_text, validate_enum, MAX_TITLE_LENGTH, MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, VALID_VISIBILITIES, DEFAULT_STAGES, SYSTEM_STATUSES, parse_stages, validate_stages
 from event_bus import publish
 
 
@@ -161,13 +161,7 @@ def create_project(params, query, body, headers):
     actor = headers.get("x-actor", "owner")
 
     # Default JSON fields
-    default_statuses = [
-        {"key": "proposed", "label": "Proposed", "color": "#f59e0b"},
-        {"key": "todo", "label": "To Do", "color": "#6b7280"},
-        {"key": "in_progress", "label": "In Progress", "color": "#3b82f6"},
-        {"key": "review", "label": "Review", "color": "#8b5cf6"},
-        {"key": "done", "label": "Done", "color": "#22c55e"},
-    ]
+    default_statuses = [dict(st) for st in DEFAULT_STAGES]
     default_priorities = [
         {"key": "critical", "label": "Critical", "color": "#ef4444"},
         {"key": "high", "label": "High", "color": "#f97316"},
@@ -200,7 +194,12 @@ def create_project(params, query, body, headers):
     description = validate_text(data.get("description"), MAX_DESCRIPTION_LENGTH, "Project description")
     icon = (data.get("icon") or "📋").strip()
     color = (data.get("color") or "#3b82f6").strip()
-    statuses = data.get("statuses") or default_statuses
+    statuses = default_statuses
+    if data.get("statuses"):
+        statuses, stages_err = validate_stages(data["statuses"])
+        if stages_err:
+            conn.close()
+            return 400, {"error": stages_err, "code": "VALIDATION_ERROR"}
     priorities = data.get("priorities") or default_priorities
     tags = data.get("tags") or []
     metadata = data.get("metadata") or {}
@@ -295,8 +294,31 @@ def update_project(params, query, body, headers):
         except (ValueError, TypeError):
             pass
 
-    # JSON fields
-    for field in ("statuses", "priorities", "tags", "metadata"):
+    # Workflow stages — validate shape and refuse to drop stages still in use
+    if "statuses" in data and data["statuses"] is not None:
+        new_stages, stages_err = validate_stages(data["statuses"])
+        if stages_err:
+            conn.close()
+            return 400, {"error": stages_err, "code": "VALIDATION_ERROR"}
+        old_keys = {str(st["key"]) for st in parse_stages(row["statuses"])}
+        removed = old_keys - {st["key"] for st in new_stages} - SYSTEM_STATUSES
+        if removed:
+            marks = ",".join("?" * len(removed))
+            in_use = conn.execute(
+                f"SELECT status, COUNT(*) AS n FROM tasks WHERE project_id = ? AND status IN ({marks}) GROUP BY status",
+                (project_id, *sorted(removed)),
+            ).fetchall()
+            if in_use:
+                counts = {r["status"]: r["n"] for r in in_use}
+                conn.close()
+                detail = ", ".join(f"{k} ({n})" for k, n in counts.items())
+                return 409, {"error": f"Cannot remove stages that still have tasks: {detail}. Move those tasks first.",
+                             "code": "STAGE_IN_USE", "stages": counts}
+        updates["statuses"] = json.dumps(new_stages)
+        detail_changes["statuses"] = [st["key"] for st in new_stages]
+
+    # Other JSON fields
+    for field in ("priorities", "tags", "metadata"):
         if field in data and data[field] is not None:
             updates[field] = json.dumps(data[field])
 
@@ -509,13 +531,7 @@ def setup(params, query, body, headers):
     icon = (data.get("icon") or "📋").strip()
     color = (data.get("color") or "#3b82f6").strip()
 
-    default_statuses = [
-        {"key": "proposed", "label": "Proposed", "color": "#f59e0b"},
-        {"key": "todo", "label": "To Do", "color": "#6b7280"},
-        {"key": "in_progress", "label": "In Progress", "color": "#3b82f6"},
-        {"key": "review", "label": "Review", "color": "#8b5cf6"},
-        {"key": "done", "label": "Done", "color": "#22c55e"},
-    ]
+    default_statuses = [dict(st) for st in DEFAULT_STAGES]
     default_priorities = [
         {"key": "critical", "label": "Critical", "color": "#ef4444"},
         {"key": "high", "label": "High", "color": "#f97316"},

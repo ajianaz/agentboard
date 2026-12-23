@@ -16,7 +16,7 @@ from db import get_db, gen_id
 from api import router
 from api.validation import (
     validate_enum, validate_title, validate_text, validate_task_type,
-    VALID_STATUSES, VALID_PRIORITIES,
+    VALID_PRIORITIES, parse_stages, allowed_statuses, default_status,
     MAX_TITLE_LENGTH, MAX_DESCRIPTION_LENGTH,
 )
 from webhook import on_task_created, on_task_assigned, on_task_status_changed, on_task_comment
@@ -115,6 +115,8 @@ HITL_TRANSITIONS = {
     ("proposed", "todo"): ("approved", "Task approved and moved to To Do"),
     # proposed → rejected (owner rejects)
     ("proposed", "rejected"): ("rejected", "Task rejected"),
+    # rejected → proposed (owner changes their mind)
+    ("rejected", "proposed"): ("restored", "Rejected idea restored to Proposed"),
     # repurposed → todo (content repurposed for new use)
     ("repurposed", "todo"): ("repurposed", "Task repurposed and moved to To Do"),
     # any → in_progress (agent starts work)
@@ -230,7 +232,7 @@ def create_task(params, query, body, headers):
     conn = get_db()
 
     # Resolve project
-    project = conn.execute("SELECT id FROM projects WHERE slug = ?", (slug,)).fetchone()
+    project = conn.execute("SELECT id, statuses FROM projects WHERE slug = ?", (slug,)).fetchone()
     if not project:
         conn.close()
         return 404, {"error": f"Project '{slug}' not found", "code": "NOT_FOUND"}
@@ -244,10 +246,13 @@ def create_task(params, query, body, headers):
         return 400, {"error": title_err, "code": "VALIDATION_ERROR"}
 
     description = validate_text(data.get("description"), MAX_DESCRIPTION_LENGTH, "Task description")
-    status = validate_enum(data.get("status"), VALID_STATUSES)
-    if status is None and data.get("status"):
-        raise ValueError(f"Invalid status: {data['status']}")
-    status = status or "todo"
+    stages = parse_stages(project["statuses"])
+    allowed = allowed_statuses(stages)
+    status = str(data.get("status") or "").strip().lower()
+    if status and status not in allowed:
+        conn.close()
+        return 400, {"error": f"Invalid status '{status}'. Must be one of: {', '.join(sorted(allowed))}", "code": "VALIDATION_ERROR"}
+    status = status or default_status(stages)
     priority = validate_enum(data.get("priority"), VALID_PRIORITIES)
     if priority is None and data.get("priority"):
         raise ValueError(f"Invalid priority: {data['priority']}")
@@ -368,10 +373,12 @@ def update_task(params, query, body, headers):
 
     # Status — HITL transitions
     if "status" in data and data["status"] is not None:
-        new_status = validate_enum(data["status"], VALID_STATUSES)
-        if new_status is None:
+        proj_row = conn.execute("SELECT statuses FROM projects WHERE id = ?", (project_id,)).fetchone()
+        allowed = allowed_statuses(parse_stages(proj_row["statuses"] if proj_row else None))
+        new_status = str(data["status"]).strip().lower()
+        if new_status not in allowed:
             conn.close()
-            return 400, {"error": f"Invalid status. Must be one of: {', '.join(sorted(VALID_STATUSES))}", "code": "VALIDATION_ERROR"}
+            return 400, {"error": f"Invalid status '{new_status}'. Must be one of: {', '.join(sorted(allowed))}", "code": "VALIDATION_ERROR"}
         if new_status != old_status:
             updates["status"] = new_status
 
@@ -446,7 +453,9 @@ def update_task(params, query, body, headers):
 
     # Due date
     if "due_date" in data:
-        updates["due_date"] = str(data["due_date"]).strip() or None
+        due = data["due_date"]
+        due = "" if due is None else str(due).strip()
+        updates["due_date"] = None if due in ("", "None", "null") else due
 
     # Position
     if "position" in data and data["position"] is not None:
@@ -575,7 +584,9 @@ def delete_task(params, query, body, headers):
     proj_row = conn.execute("SELECT slug FROM projects WHERE id = ?", (project_id,)).fetchone()
     project_slug = proj_row["slug"] if proj_row else ""
 
-    # Delete comments associated with this task
+    # Delete image attachments (rows + files) and comments associated with this task
+    from api.attachments import delete_task_attachments
+    delete_task_attachments(conn, task_id)
     conn.execute("DELETE FROM comments WHERE target_type = 'task' AND target_id = ?", (task_id,))
 
     # Delete the task
@@ -700,6 +711,11 @@ def get_task(params, query, body, headers):
     ).fetchall()
 
     task["comments"] = [dict(c) for c in comment_rows]
+    from api import is_authenticated
+    from api.attachments import attachments_by_comment
+    atts = attachments_by_comment(conn, [c["id"] for c in task["comments"]], is_authenticated(headers))
+    for c in task["comments"]:
+        c["attachments"] = atts.get(c["id"], [])
 
     conn.close()
     return 200, {"task": task}

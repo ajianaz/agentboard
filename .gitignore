@@ -17,3 +17,8 @@ build/
 agentboard.db.empty-backup
 agentboard.db.bak
 agentboard.toml
+uploads/
+public_url.txt
+.env.*
+!.env.example
+*.db.bak

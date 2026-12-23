@@ -508,7 +508,7 @@ def _status_transition(plan_id: str, target_status: str, actor: str, body: bytes
     )
 
     project_slug = _resolve_project_slug(conn, plan["project_id"])
-    on_plan_status_changed(updated, old_status, target_status, project_slug or "")
+    on_plan_status_changed(updated, old_status, target_status, project_slug or "", actor)
 
     conn.commit()
     conn.close()
@@ -678,7 +678,7 @@ def update_step(params, query, body, headers):
 
     if all_terminal and len(step_results) > 0:
         project_slug = _resolve_project_slug(conn, plan["project_id"])
-        on_plan_status_changed(updated, "executing", "done", project_slug or "")
+        on_plan_status_changed(updated, "executing", "done", project_slug or "", actor)
 
     conn.commit()
     conn.close()

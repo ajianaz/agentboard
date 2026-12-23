@@ -29,6 +29,7 @@ import json
 import time
 from db import get_db
 from api import router
+from api.validation import STAGE_KEY_RE, parse_stages, allowed_statuses
 
 # ── Simple in-memory rate limiter ──────────────────────────────────────
 _rate_limits: dict[str, list[float]] = {}
@@ -49,7 +50,6 @@ def _check_rate_limit(agent: str) -> bool:
     return True
 
 
-VALID_STATUSES = {"todo", "proposed", "in_progress", "review", "done"}
 
 
 @router.post("/api/webhook/task-update")
@@ -70,8 +70,8 @@ def webhook_task_update(params, query, body, headers):
         return 400, {"error": "agent is required", "code": "VALIDATION_ERROR"}
     if not task_ref:
         return 400, {"error": "task_ref is required", "code": "VALIDATION_ERROR"}
-    if new_status not in VALID_STATUSES:
-        return 400, {"error": f"status must be one of: {', '.join(sorted(VALID_STATUSES))}", "code": "VALIDATION_ERROR"}
+    if not STAGE_KEY_RE.match(new_status):
+        return 400, {"error": "status must be a stage key of the task's project (e.g. todo, in_progress, review, done)", "code": "VALIDATION_ERROR"}
 
     # Rate limit
     if not _check_rate_limit(agent):
@@ -92,6 +92,12 @@ def webhook_task_update(params, query, body, headers):
     task_id = row["id"]
     project_id = row["project_id"]
     old_status = row["status"]
+
+    proj_row = conn.execute("SELECT statuses FROM projects WHERE id = ?", (project_id,)).fetchone()
+    allowed = allowed_statuses(parse_stages(proj_row["statuses"] if proj_row else None))
+    if new_status not in allowed:
+        conn.close()
+        return 400, {"error": f"status must be one of: {', '.join(sorted(allowed))}", "code": "VALIDATION_ERROR"}
 
     if old_status == new_status:
         conn.close()
@@ -127,8 +133,14 @@ def webhook_task_update(params, query, body, headers):
     conn.commit()
 
     # Fetch updated task
-    updated = conn.execute("SELECT id, title, status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    updated = conn.execute("SELECT id, title, status, assignee, priority FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    slug_row = conn.execute("SELECT slug FROM projects WHERE id = ?", (project_id,)).fetchone()
     conn.close()
+
+    # Owner notification (Telegram) — no-op unless configured
+    import notifier
+    notifier.task_status_changed(dict(updated), old_status, new_status, agent,
+                                 slug_row["slug"] if slug_row else "")
 
     return 200, {
         "message": "Task updated",
