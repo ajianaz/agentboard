@@ -11,6 +11,10 @@ import sqlite3
 
 import pytest
 
+# Never send real Telegram messages from tests — a developer's .env may hold a
+# live bot token. Subprocess servers inherit this through os.environ.
+os.environ["AGENTBOARD_TELEGRAM_ENABLED"] = "false"
+
 # Ensure we can import from project root
 sys_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if sys_path not in __import__("sys").path:

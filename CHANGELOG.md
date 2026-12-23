@@ -4,6 +4,21 @@ All notable changes to AgentBoard are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **Task Attachments** — Upload, list, download, and delete image attachments per task (`api/attachments.py`)
+- **Local Media Streaming** — Stream local video, audio, and image files referenced in task comments with HTTP range support (`api/media.py`)
+- **Markdown Viewer** — Built-in reader for local `.md` files linked from tasks (`static/js/md-viewer.js`)
+- **Telegram Notifier** — Background owner notification worker with env/TOML config (`notifier.py`, `tests/test_notifier.py`)
+- **Workflow Stage Editor** — Custom board columns and approval gates per project in Settings
+- **Agent identity** — Bind API keys to agents and restrict key management to owners
+- **Proposal review** — Reject a proposal with a reason and restore it later
+
+### Changed
+- **Schema v16** — Database migrations updated to v16
+- **UI & Panel Improvements** — Expanded task panel, sidebar, board, overview, settings, and styling
+
 ## [0.7.0] - 2026-05-08
 
 ### Added

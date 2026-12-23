@@ -290,6 +290,130 @@ class TestTasksE2E:
             s, d = api("PATCH", f"{base}/api/tasks/{task['id']}", {"status": status}, key)
             assert s == 200, f"status {status}: {s} {d}"
 
+    def test_reject_proposed_with_reason_then_restore(self, server):
+        """Owner rejects a proposed idea with a reason (as comment), then restores it."""
+        base, key = server
+        p = create_project(base, key, "Reject Ideas")
+        tid = self._mk_task(base, key, p["slug"], title="Idea to reject", status="proposed")["id"]
+
+        s, d = api("PATCH", f"{base}/api/tasks/{tid}",
+                   {"status": "rejected", "comment": "✕ Rejected: overlaps EP-030"}, key)
+        assert s == 200 and d["task"]["status"] == "rejected"
+
+        s, d = api("GET", f"{base}/api/tasks/{tid}")
+        task = d.get("task", d)
+        assert any(c["content"] == "✕ Rejected: overlaps EP-030" for c in task["comments"])
+
+        s, d = api("PATCH", f"{base}/api/tasks/{tid}", {"status": "proposed"}, key)
+        assert s == 200 and d["task"]["status"] == "proposed"
+
+        s, d = api("GET", f"{base}/api/activity", query_params={"project": p["slug"]}, api_key=key)
+        assert s == 200
+        actions = [a["action"] for a in d["activity"] if a.get("target_id") == tid]
+        assert "rejected" in actions and "restored" in actions
+
+
+# ===========================================================================
+# Tests — Workflow stages (per-project statuses)
+# ===========================================================================
+
+class TestWorkflowStagesE2E:
+    CHAIN = [
+        {"key": "proposed", "label": "Proposed", "color": "#f59e0b", "approval": True},
+        {"key": "todo", "label": "To Do", "color": "#6b7280"},
+        {"key": "in_progress", "label": "In Progress", "color": "#3b82f6"},
+        {"key": "review", "label": "Review", "color": "#8b5cf6", "approval": True},
+        {"key": "leader_approved", "label": "Leader Approved", "color": "#06b6d4", "approval": True},
+        {"key": "human_approved", "label": "Human Approved", "color": "#10b981", "approval": True},
+        {"key": "done", "label": "Done", "color": "#22c55e"},
+    ]
+
+    def _mk(self, base, key, slug, status=None):
+        body = {"title": "Stage task"}
+        if status:
+            body["status"] = status
+        return api("POST", f"{base}/api/projects/{slug}/tasks", body, key)
+
+    def test_custom_stage_accepted_after_adding(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stages Custom")["slug"]
+        s, d = self._mk(base, key, slug, "leader_approved")
+        assert s == 400, "unknown stage must be rejected before it exists"
+
+        s, d = api("PATCH", f"{base}/api/projects/{slug}", {"statuses": self.CHAIN}, key)
+        assert s == 200, d
+        assert [st["key"] for st in d["project"]["statuses"]] == [st["key"] for st in self.CHAIN]
+        assert d["project"]["statuses"][4]["approval"] is True
+
+        s, d = self._mk(base, key, slug, "leader_approved")
+        assert s == 201, d
+        tid = d["task"]["id"]
+        s, d = api("PATCH", f"{base}/api/tasks/{tid}", {"status": "human_approved"}, key)
+        assert s == 200 and d["task"]["status"] == "human_approved"
+        s, d = api("PATCH", f"{base}/api/tasks/{tid}", {"status": "done"}, key)
+        assert s == 200 and d["task"]["completed_at"]
+
+    def test_status_outside_stages_rejected(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stages Strict")["slug"]
+        stages = [st for st in self.CHAIN if st["key"] != "review"]
+        s, d = api("PATCH", f"{base}/api/projects/{slug}", {"statuses": stages}, key)
+        assert s == 200, d
+        s, d = self._mk(base, key, slug, "review")
+        assert s == 400 and d["code"] == "VALIDATION_ERROR"
+        # system statuses always allowed
+        for st in ("proposed", "rejected", "done"):
+            s, d = self._mk(base, key, slug, st)
+            assert s == 201, (st, d)
+
+    def test_default_status_uses_first_work_stage(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stages Default")["slug"]
+        stages = [{"key": "proposed", "label": "P"}, {"key": "backlog", "label": "Backlog"},
+                  {"key": "done", "label": "Done"}]
+        s, d = api("PATCH", f"{base}/api/projects/{slug}", {"statuses": stages}, key)
+        assert s == 200, d
+        s, d = self._mk(base, key, slug)
+        assert s == 201 and d["task"]["status"] == "backlog"
+
+    def test_cannot_remove_stage_in_use(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stages InUse")["slug"]
+        s, d = self._mk(base, key, slug, "review")
+        assert s == 201
+        stages = [st for st in self.CHAIN if st["key"] != "review"]
+        s, d = api("PATCH", f"{base}/api/projects/{slug}", {"statuses": stages}, key)
+        assert s == 409 and d["code"] == "STAGE_IN_USE"
+        assert d["stages"] == {"review": 1}
+
+    def test_invalid_stage_definitions(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stages Invalid")["slug"]
+        bad = [
+            [],
+            [{"key": "Has Space"}],
+            [{"key": "todo"}, {"key": "todo"}],
+            [{"key": "rejected"}],
+            [{"key": "todo", "color": "blue"}],
+        ]
+        for stages in bad:
+            s, d = api("PATCH", f"{base}/api/projects/{slug}", {"statuses": stages}, key)
+            assert s == 400, (stages, s, d)
+
+    def test_webhook_task_update_respects_stages(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stages Webhook")["slug"]
+        api("PATCH", f"{base}/api/projects/{slug}", {"statuses": self.CHAIN}, key)
+        ref = f"WH-{_uid()}"
+        s, d = api("POST", f"{base}/api/projects/{slug}/tasks", {"title": f"{ref} task"}, key)
+        assert s == 201
+        s, d = api("POST", f"{base}/api/webhook/task-update",
+                   {"agent": "e2e", "task_ref": ref, "status": "leader_approved"}, key)
+        assert s == 200, d
+        s, d = api("POST", f"{base}/api/webhook/task-update",
+                   {"agent": "e2e", "task_ref": ref, "status": "nonexistent_stage"}, key)
+        assert s == 400, d
+
 
 # ===========================================================================
 # Tests — Pages CRUD
@@ -435,6 +559,336 @@ class TestCommentsE2E:
         s, d = api("GET", f"{base}/api/tasks/{tid}/comments")
         assert s == 200
         assert len(d.get("comments", [])) >= 2
+
+
+class TestTaskMediaE2E:
+    """Video/audio/image paths mentioned in comments can be streamed and revealed; folders opened."""
+
+    def _setup(self, server, tmp_path):
+        base, key = server
+        root = tmp_path / "proj"
+        (root / "outputs" / "shorts").mkdir(parents=True)
+        payload = bytes(range(256)) * 40  # 10240 bytes
+        (root / "outputs" / "shorts" / "EP-001.mp4").write_bytes(payload)
+        (root / "outputs" / "shorts" / "EP-002.mp4").write_bytes(payload[:100])
+        (root / "notes.txt").write_text("secret")
+        slug = create_project(base, key, "Media")["slug"]
+        s, td = api("POST", f"{base}/api/projects/{slug}/tasks", {"title": "Render"}, key)
+        tid = td["task"]["id"]
+        abs_path = str(root / "outputs" / "shorts" / "EP-001.mp4")
+        api("POST", f"{base}/api/tasks/{tid}/comments",
+            {"author": "bot", "content": f"File final: {abs_path} (10 KB)"}, key)
+        api("POST", f"{base}/api/tasks/{tid}/comments",
+            {"author": "bot", "content": "Also outputs/shorts/EP-002.mp4 and " + str(root / "notes.txt")}, key)
+        return base, key, slug, tid, abs_path, payload
+
+    def _get(self, url, headers=None):
+        req = urllib.request.Request(url, headers=headers or {})
+        try:
+            r = urllib.request.urlopen(req, timeout=10)
+            return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_stream_full_and_range(self, server, tmp_path):
+        from urllib.parse import quote
+        base, key, slug, tid, abs_path, payload = self._setup(server, tmp_path)
+        url = f"{base}/api/tasks/{tid}/media?path={quote(abs_path)}"
+        s, h, data = self._get(url)
+        assert s == 200 and data == payload
+        assert h["Content-Type"] == "video/mp4" and h["Accept-Ranges"] == "bytes"
+        s, h, data = self._get(url, {"Range": "bytes=100-199"})
+        assert s == 206 and data == payload[100:200]
+        assert h["Content-Range"] == f"bytes 100-199/{len(payload)}"
+        s, h, data = self._get(url, {"Range": "bytes=-10"})
+        assert s == 206 and data == payload[-10:]
+        s, _, _ = self._get(url, {"Range": "bytes=999999-"})
+        assert s == 416
+
+    def test_relative_path_resolved_from_sibling_absolute_path(self, server, tmp_path):
+        base, key, slug, tid, abs_path, payload = self._setup(server, tmp_path)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info", query_params={"path": "outputs/shorts/EP-002.mp4"})
+        assert s == 200, d
+        assert d["path"].endswith("outputs/shorts/EP-002.mp4") and d["size"] == 100 and d["kind"] == "video"
+
+    def test_media_root_setting_used_for_relative_paths(self, server, tmp_path):
+        base, key, slug, tid, abs_path, payload = self._setup(server, tmp_path)
+        other = tmp_path / "elsewhere" / "outputs" / "shorts"
+        other.mkdir(parents=True)
+        (other / "EP-002.mp4").write_bytes(b"x" * 7)
+        api("PATCH", f"{base}/api/projects/{slug}", {"metadata": {"media_root": str(tmp_path / "elsewhere")}}, key)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info", query_params={"path": "outputs/shorts/EP-002.mp4"})
+        assert s == 200 and d["size"] == 7
+
+    def test_only_referenced_media_paths_are_served(self, server, tmp_path):
+        base, key, slug, tid, abs_path, payload = self._setup(server, tmp_path)
+        unreferenced = abs_path.replace("EP-001", "EP-002")
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info", query_params={"path": unreferenced})
+        assert s == 403
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info", query_params={"path": str(tmp_path / "proj" / "notes.txt")})
+        assert s == 400
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info", query_params={"path": "/etc/../etc/passwd.mp4"})
+        assert s == 403
+        s, d = api("POST", f"{base}/api/tasks/{tid}/media/reveal", {"path": unreferenced}, key)
+        assert s == 403
+        s, d = api("POST", f"{base}/api/tasks/{tid}/media/reveal", {"path": abs_path})
+        assert s == 401, "reveal must require auth"
+
+    def test_image_in_comment_is_served(self, server, tmp_path):
+        from urllib.parse import quote
+        base, key, slug, tid, abs_path, payload = self._setup(server, tmp_path)
+        png = b"\x89PNG\r\n\x1a\n" + bytes(64)
+        img = tmp_path / "proj" / "out" / "storyboard.jpg"
+        img.parent.mkdir(parents=True)
+        img.write_bytes(png)
+        (tmp_path / "proj" / "out" / "other.png").write_bytes(png)
+        api("POST", f"{base}/api/tasks/{tid}/comments",
+            {"author": "bot", "content": f"Storyboard: {img}"}, key)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info", query_params={"path": str(img)})
+        assert s == 200 and d["kind"] == "image" and d["size"] == len(png), d
+        s, h, data = self._get(f"{base}/api/tasks/{tid}/media?path={quote(str(img))}")
+        assert s == 200 and data == png
+        assert h["Content-Type"] == "image/jpeg" and h["X-Content-Type-Options"] == "nosniff"
+        assert "default-src 'none'" in h["Content-Security-Policy"]
+        # A sibling image the task never mentions stays private.
+        s, d = api("GET", f"{base}/api/tasks/{tid}/media/info",
+                   query_params={"path": str(tmp_path / "proj" / "out" / "other.png")})
+        assert s == 403
+        # Video responses are not given the image-only CSP.
+        s, h, _ = self._get(f"{base}/api/tasks/{tid}/media?path={quote(abs_path)}")
+        assert s == 200 and "Content-Security-Policy" not in h
+
+    def test_folders_mentioned_in_task_are_listed(self, server, tmp_path):
+        base, key, slug, tid, abs_path, payload = self._setup(server, tmp_path)
+        root = tmp_path / "proj"
+        episode = root / "episodes" / "sambal-minum-air-es"
+        episode.mkdir(parents=True)
+        (root / "episodes" / "private").mkdir()
+        api("POST", f"{base}/api/tasks/{tid}/comments", {"author": "bot", "content": (
+            f"Folder episode: {episode}/ lalu cek {root}/episodes. "
+            f"Juga outputs/shorts/ dan/atau {root}/notes.txt, /nope/missing/, https://example.com/a/b/"
+        )}, key)
+        url = f"{base}/api/tasks/{tid}/media/folders"
+        s, d = api("GET", url, api_key=key)
+        assert s == 200, d
+        # As written in the task: trailing slash kept, sentence full stop dropped,
+        # relative folder resolved; files, missing paths and URLs are left out.
+        assert d["folders"] == [f"{episode}/", f"{root}/episodes", "outputs/shorts/"], d
+        # Which paths exist is only told to someone who could open them.
+        s, d = api("GET", url)
+        assert s == 200 and d["folders"] == []
+        s, d = api("GET", f"{base}/api/tasks/0000000000000000/media/folders", api_key=key)
+        assert s == 404
+        # Opening follows the same rules as files: referenced by the task, and authenticated.
+        s, d = api("POST", f"{base}/api/tasks/{tid}/media/reveal", {"path": str(root / "episodes" / "private")}, key)
+        assert s == 403
+        s, d = api("POST", f"{base}/api/tasks/{tid}/media/reveal", {"path": "/nope/missing/"}, key)
+        assert s == 404
+        s, d = api("POST", f"{base}/api/tasks/{tid}/media/reveal", {"path": f"{episode}/"})
+        assert s == 401, "opening a folder must require auth"
+
+    def test_reveal_opens_folders_and_selects_files(self, tmp_path):
+        from api.media import _reveal_command
+        folder = tmp_path / "episodes"
+        folder.mkdir()
+        bundle = tmp_path / "Tool.app"
+        bundle.mkdir()
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(b"x")
+        assert _reveal_command(folder, "darwin") == ["open", str(folder)]
+        assert _reveal_command(clip, "darwin") == ["open", "-R", str(clip)]
+        # A bundle is a folder the OS would launch — select it, never open it.
+        assert _reveal_command(bundle, "darwin") == ["open", "-R", str(bundle)]
+        assert _reveal_command(folder, "win32") == ["explorer", str(folder)]
+        assert _reveal_command(clip, "win32") == ["explorer", "/select,", str(clip)]
+        assert _reveal_command(folder, "linux") == ["xdg-open", str(folder)]
+        assert _reveal_command(clip, "linux") == ["xdg-open", str(tmp_path)]
+
+
+class TestTaskDocE2E:
+    """Markdown files mentioned in a task can be read by the in-app reader."""
+
+    def _setup(self, server, tmp_path):
+        base, key = server
+        root = tmp_path / "proj"
+        (root / "bank-ide").mkdir(parents=True)
+        body = "# Batch 01\n\n| ID | Judul |\n|---|---|\n| `#001` | Ide pertama — café ☕ |\n"
+        (root / "bank-ide" / "batch-01.md").write_text(body, encoding="utf-8")
+        (root / "bank-ide" / "batch-02.md").write_text("# Batch 02\n", encoding="utf-8")
+        (root / "bank-ide" / "private.md").write_text("# secret\n", encoding="utf-8")
+        (root / "notes.txt").write_text("secret")
+        abs_path = str(root / "bank-ide" / "batch-01.md")
+        slug = create_project(base, key, "Docs")["slug"]
+        s, td = api("POST", f"{base}/api/projects/{slug}/tasks", {
+            "title": "Bank ide",
+            "description": f"Detail Lengkap: {abs_path}\n(Geser kartu ini dari Proposed -> To Do)",
+        }, key)
+        tid = td["task"]["id"]
+        api("POST", f"{base}/api/tasks/{tid}/comments",
+            {"author": "bot", "content": "Lanjutan: bank-ide/batch-02.md, catatan " + str(root / "notes.txt")}, key)
+        return base, key, slug, tid, root, abs_path, body
+
+    def test_doc_in_description_is_returned(self, server, tmp_path):
+        base, key, slug, tid, root, abs_path, body = self._setup(server, tmp_path)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": abs_path})
+        assert s == 200, d
+        assert d["content"] == body and d["name"] == "batch-01.md"
+        assert d["size"] == len(body.encode("utf-8")) and d["path"].endswith("bank-ide/batch-01.md")
+        assert len(d["modified"]) == 19
+
+    def test_relative_doc_in_comment_is_resolved(self, server, tmp_path):
+        base, key, slug, tid, root, abs_path, body = self._setup(server, tmp_path)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": "bank-ide/batch-02.md"})
+        assert s == 200, d
+        assert d["content"] == "# Batch 02\n"
+
+    def test_only_referenced_markdown_is_served(self, server, tmp_path):
+        base, key, slug, tid, root, abs_path, body = self._setup(server, tmp_path)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": str(root / "bank-ide" / "private.md")})
+        assert s == 403
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": str(root / "notes.txt")})
+        assert s == 400, "only markdown extensions are readable"
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": str(root / "bank-ide" / "gone.md")})
+        assert s == 403
+        s, d = api("GET", f"{base}/api/tasks/0000000000000000/doc", query_params={"path": abs_path})
+        assert s == 404
+        # A referenced path that is not on disk
+        api("POST", f"{base}/api/tasks/{tid}/comments", {"author": "bot", "content": "Lihat /nope/missing.md"}, key)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": "/nope/missing.md"})
+        assert s == 404
+        s, d = api("POST", f"{base}/api/tasks/{tid}/media/reveal", {"path": abs_path})
+        assert s == 401, "reveal must require auth"
+
+    def test_hidden_project_doc_needs_auth(self, server, tmp_path):
+        base, key, slug, tid, root, abs_path, body = self._setup(server, tmp_path)
+        api("PATCH", f"{base}/api/projects/{slug}", {"visibility": "hidden"}, key)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", query_params={"path": abs_path})
+        assert s == 404
+        s, d = api("GET", f"{base}/api/tasks/{tid}/doc", api_key=key, query_params={"path": abs_path})
+        assert s == 200
+
+
+class TestStageEntryTimeE2E:
+    """status_changed_at records when a task entered its current stage (board sorts by it)."""
+
+    def test_status_change_stamps_time_other_edits_do_not(self, server):
+        base, key = server
+        slug = create_project(base, key, "Stage Time")["slug"]
+        s, d = api("POST", f"{base}/api/projects/{slug}/tasks", {"title": "Move me", "status": "todo"}, key)
+        tid = d["task"]["id"]
+        assert d["task"]["status_changed_at"] is None  # board falls back to created_at
+
+        s, d = api("PATCH", f"{base}/api/tasks/{tid}", {"status": "review"}, key)
+        assert s == 200 and d["task"]["status_changed_at"]
+        stamped = d["task"]["status_changed_at"]
+
+        s, d = api("PATCH", f"{base}/api/tasks/{tid}", {"title": "Renamed"}, key)
+        assert d["task"]["status_changed_at"] == stamped
+
+        s, d = api("GET", f"{base}/api/projects/{slug}/tasks")
+        assert d["tasks"][0]["status_changed_at"] == stamped
+
+
+class TestCommentImagesE2E:
+    """Images attached to comments are stored, listed with the comment, and readable by agents."""
+
+    PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+           b"\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xff\xff?\x00\x05\xfe\x02\xfe\xa7V\xbd\xfa"
+           b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
+    def _task(self, base, key):
+        slug = create_project(base, key, "Images")["slug"]
+        s, d = api("POST", f"{base}/api/projects/{slug}/tasks", {"title": "Needs a screenshot"}, key)
+        return slug, d["task"]["id"]
+
+    def _raw_upload(self, base, key, tid, data, ctype="image/png", name="shot.png"):
+        req = urllib.request.Request(f"{base}/api/tasks/{tid}/attachments?filename={name}",
+                                     data=data, method="POST")
+        req.add_header("Content-Type", ctype)
+        if key:
+            req.add_header("Authorization", f"Bearer {key}")
+        try:
+            r = urllib.request.urlopen(req, timeout=10)
+            return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_upload_then_comment_and_read_back(self, server):
+        import base64
+        base, key = server
+        slug, tid = self._task(base, key)
+        s, d = self._raw_upload(base, key, tid, self.PNG)
+        assert s == 201, d
+        att = d["attachment"]
+        assert att["mime"] == "image/png" and att["size"] == len(self.PNG) and att["comment_id"] is None
+        assert Path(att["path"]).read_bytes() == self.PNG
+
+        s, d = api("POST", f"{base}/api/tasks/{tid}/comments", {"content": "", "attachment_ids": [att["id"]]}, key)
+        assert s == 201, d
+        assert [a["id"] for a in d["comment"]["attachments"]] == [att["id"]]
+
+        # Listed with the comment (public read hides the disk path)
+        s, d = api("GET", f"{base}/api/tasks/{tid}/comments")
+        c = d["comments"][0]
+        assert c["attachments"][0]["url"] == f"/api/attachments/{att['id']}"
+        assert "path" not in c["attachments"][0]
+        s, d = api("GET", f"{base}/api/tasks/{tid}", api_key=key)
+        assert d["task"]["comments"][0]["attachments"][0]["path"] == att["path"]
+
+        # Raw bytes and base64 JSON for vision models
+        r = urllib.request.urlopen(f"{base}/api/attachments/{att['id']}", timeout=10)
+        assert r.headers["Content-Type"] == "image/png" and r.read() == self.PNG
+        s, d = api("GET", f"{base}/api/attachments/{att['id']}", query_params={"format": "base64"})
+        assert s == 200 and base64.b64decode(d["data_base64"]) == self.PNG and d["mime"] == "image/png"
+
+        # An attachment can only be used once
+        s, d = api("POST", f"{base}/api/tasks/{tid}/comments", {"content": "again", "attachment_ids": [att["id"]]}, key)
+        assert s == 400
+
+    def test_inline_base64_images_in_comment(self, server):
+        import base64
+        base, key = server
+        slug, tid = self._task(base, key)
+        b64 = base64.b64encode(self.PNG).decode()
+        s, d = api("POST", f"{base}/api/tasks/{tid}/comments", {
+            "content": "two frames",
+            "images": [{"filename": "a.png", "data_base64": b64},
+                       {"filename": "b.png", "data_base64": "data:image/png;base64," + b64}],
+        }, key)
+        assert s == 201, d
+        assert [a["filename"] for a in d["comment"]["attachments"]] == ["a.png", "b.png"]
+        s, d = api("GET", f"{base}/api/tasks/{tid}/attachments")
+        assert len(d["attachments"]) == 2
+
+    def test_rejects_non_images_and_requires_auth(self, server):
+        import base64
+        base, key = server
+        slug, tid = self._task(base, key)
+        s, d = self._raw_upload(base, key, tid, b"<svg onload=alert(1)></svg>", "image/svg+xml", "x.svg")
+        assert s == 400
+        s, d = self._raw_upload(base, key, tid, b"GIF89a" + b"\x00" * 8 * 1024 * 1024, "image/gif")
+        assert s in (413, 400)
+        s, d = self._raw_upload(base, None, tid, self.PNG)
+        assert s == 401
+        s, d = api("POST", f"{base}/api/tasks/{tid}/comments",
+                   {"content": "x", "images": [{"filename": "t.txt", "data_base64": base64.b64encode(b"hello").decode()}]}, key)
+        assert s == 400
+        s, d = api("GET", f"{base}/api/tasks/{tid}/comments")
+        assert d["comments"] == [], "failed image must not leave a half-created comment"
+        s, d = api("POST", f"{base}/api/tasks/{tid}/comments", {"content": ""}, key)
+        assert s == 400
+
+    def test_deleting_task_removes_files(self, server):
+        base, key = server
+        slug, tid = self._task(base, key)
+        s, d = self._raw_upload(base, key, tid, self.PNG)
+        path = Path(d["attachment"]["path"])
+        assert path.exists()
+        s, _ = api("DELETE", f"{base}/api/tasks/{tid}", api_key=key)
+        assert s == 200
+        assert not path.exists()
+        s, _ = api("GET", f"{base}/api/attachments/{d['attachment']['id']}")
+        assert s == 404
 
 
 # ===========================================================================

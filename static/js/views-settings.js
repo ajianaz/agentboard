@@ -16,7 +16,21 @@ async function renderProjectSettings(app,slug){
     <div class="form-group"><div class="field-row"><div><label>Icon (emoji)</label><input class="icon-inp" id="ps-icon" value="${esc(p.icon||'')}"></div><div><label>Color</label><input class="color-inp" id="ps-color" type="color" value="${p.color||'#3b82f6'}"></div></div></div>
     <div class="form-group"><label>Description</label><textarea id="ps-desc" rows="3">${esc(p.description||'')}</textarea></div>
     <div class="form-group"><label>Tags (comma-separated)</label><input id="ps-tags" value="${esc((p.tags||[]).join(', '))}"></div>
+    <div class="form-group"><label>Media folder <span class="tp-muted" style="font-weight:400">(optional)</span></label><input id="ps-media" placeholder="/Users/you/Works/my-project" value="${esc((p.metadata||{}).media_root||'')}"><div class="tp-muted" style="font-size:12px;margin-top:4px">Base folder for relative video/audio paths in comments, e.g. <code>outputs/shorts/EP-002.mp4</code>. Leave empty to auto-detect from absolute paths.</div></div>
     <button class="btn btn-p" onclick="saveProject('${slug}')">Save Changes</button>
+    <div class="stage-editor">
+      <div class="stage-editor-hdr">
+        <div><h3>Workflow stages</h3><p>Columns on the board and the statuses a task can have. Agents must use these keys in the API.</p></div>
+      </div>
+      <div id="stage-list"></div>
+      <div class="stage-actions">
+        <button class="btn btn-s btn-sm" onclick="addStage()">+ Add stage</button>
+        <button class="btn btn-s btn-sm" id="stage-chain-btn" onclick="addApprovalChain()">+ Leader → Human approval</button>
+        <span style="flex:1"></span>
+        <button class="btn btn-s btn-sm" onclick="resetStages()">Reset</button>
+        <button class="btn btn-p btn-sm" onclick="saveStages('${slug}')">Save stages</button>
+      </div>
+    </div>
     <div class="danger-zone">
       <h4 style="font-size:13px;font-weight:600;margin-bottom:10px;color:var(--t1)">Data</h4>
       <div style="display:flex;gap:8px;margin-bottom:12px">
@@ -29,7 +43,95 @@ async function renderProjectSettings(app,slug){
     </div>
   </div>`;
   app.innerHTML=h;
+  _psMeta=(p.metadata&&typeof p.metadata==='object')?p.metadata:{};
+  _stageOrig=JSON.parse(JSON.stringify(projectStages(p)));
+  _stages=JSON.parse(JSON.stringify(_stageOrig)).map(st=>({...st,approval:isApprovalStage(st)}));
+  _stageCounts={};
+  renderStageList();
+  const td=await api('GET','/api/projects/'+slug+'/tasks');
+  (td?.tasks||[]).forEach(t=>{_stageCounts[t.status]=(_stageCounts[t.status]||0)+1});
+  renderStageList();
 }
+
+// // ── Workflow stage editor ──
+let _stages=[],_stageOrig=[],_stageCounts={};
+const LOCKED_STAGES=['proposed','done'];
+function stageKeyFrom(label){return label.toLowerCase().trim().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,40)}
+function renderStageList(){
+  const el=document.getElementById('stage-list');
+  if(!el)return;
+  const origKeys=new Set(_stageOrig.map(s=>s.key));
+  el.innerHTML=_stages.map((s,i)=>{
+    const locked=LOCKED_STAGES.includes(s.key);
+    const isNew=!origKeys.has(s.key);
+    const n=_stageCounts[s.key]||0;
+    const delTitle=locked?'Required stage':n?`${n} task(s) in this stage — move them first`:'Remove stage';
+    return`<div class="stage-row ${s.approval?'gate':''}">
+      <div class="stage-move">
+        <button class="btn-icon" title="Move up" ${i===0?'disabled':''} onclick="moveStage(${i},-1)">▲</button>
+        <button class="btn-icon" title="Move down" ${i===_stages.length-1?'disabled':''} onclick="moveStage(${i},1)">▼</button>
+      </div>
+      <input type="color" class="stage-color" value="${esc(s.color||'#6b7280')}" onchange="_stages[${i}].color=this.value;renderStageList()">
+      <div class="stage-main">
+        <input class="stage-label" value="${esc(s.label||'')}" placeholder="Stage name" oninput="setStageLabel(${i},this.value)">
+        <div class="stage-key">key: ${isNew?`<input value="${esc(s.key)}" oninput="_stages[${i}].key=stageKeyFrom(this.value);_stages[${i}]._keyEdited=true" onblur="renderStageList()">`:`<code>${esc(s.key)}</code>`}${locked?' <span class="stage-lock">🔒 required</span>':''}${n?` <span class="stage-n">${n} task${n>1?'s':''}</span>`:''}</div>
+      </div>
+      <label class="stage-gate" title="Show Approve / ${s.key==='proposed'?'Reject':'Request changes'} buttons for tasks in this stage"><input type="checkbox" ${s.approval?'checked':''} onchange="_stages[${i}].approval=this.checked;renderStageList()"> Approval</label>
+      <button class="btn-icon stage-del" title="${esc(delTitle)}" ${locked||n?'disabled':''} onclick="removeStage(${i})">🗑</button>
+    </div>`;
+  }).join('');
+  const chain=document.getElementById('stage-chain-btn');
+  if(chain)chain.style.display=_stages.some(s=>s.key==='leader_approved'||s.key==='human_approved')?'none':'';
+}
+function setStageLabel(i,v){
+  const s=_stages[i];s.label=v;
+  if(!_stageOrig.some(o=>o.key===s.key)&&!s._keyEdited){
+    s.key=stageKeyFrom(v)||s.key;
+    const k=document.querySelector(`#stage-list .stage-row:nth-child(${i+1}) .stage-key input`);
+    if(k)k.value=s.key;
+  }
+}
+function moveStage(i,d){
+  const j=i+d;if(j<0||j>=_stages.length)return;
+  [_stages[i],_stages[j]]=[_stages[j],_stages[i]];renderStageList();
+}
+function insertBeforeDone(stage){
+  const d=_stages.findIndex(s=>s.key==='done');
+  _stages.splice(d<0?_stages.length:d,0,stage);
+}
+function addStage(){
+  let n=1;while(_stages.some(s=>s.key==='stage_'+n))n++;
+  insertBeforeDone({key:'stage_'+n,label:'',color:'#64748b',approval:false});
+  renderStageList();
+  const rows=document.querySelectorAll('#stage-list .stage-label');
+  const idx=_stages.findIndex(s=>s.key==='stage_'+n);
+  rows[idx]?.focus();
+}
+function addApprovalChain(){
+  insertBeforeDone({key:'leader_approved',label:'Leader Approved',color:'#06b6d4',approval:true});
+  insertBeforeDone({key:'human_approved',label:'Human Approved',color:'#10b981',approval:true});
+  renderStageList();
+}
+function removeStage(i){_stages.splice(i,1);renderStageList()}
+function resetStages(){_stages=JSON.parse(JSON.stringify(_stageOrig)).map(st=>({...st,approval:isApprovalStage(st)}));renderStageList()}
+async function saveStages(slug){
+  const keys=_stages.map(s=>s.key);
+  for(const s of _stages){
+    if(!s.label.trim()){toast('Every stage needs a name','err');return}
+    if(!/^[a-z0-9][a-z0-9_]{0,39}$/.test(s.key)){toast(`Invalid key "${s.key}" — use lowercase letters, digits, _`,'err');return}
+  }
+  if(new Set(keys).size!==keys.length){toast('Stage keys must be unique','err');return}
+  for(const k of LOCKED_STAGES)if(!keys.includes(k)){toast(`Stage "${k}" is required`,'err');return}
+  const statuses=_stages.map(({key,label,color,approval})=>({key,label:label.trim(),color,approval:!!approval}));
+  const r=await api('PATCH','/api/projects/'+slug,{statuses});
+  if(!r)return;
+  _stageOrig=JSON.parse(JSON.stringify(r.project?.statuses||statuses));
+  _stages=JSON.parse(JSON.stringify(_stageOrig));
+  renderStageList();
+  toast('Workflow stages saved','ok');
+  loadSidebar();
+}
+let _psMeta={};
 async function saveProject(slug){
   const body={
     name:document.getElementById('ps-name').value,
@@ -38,6 +140,11 @@ async function saveProject(slug){
     description:document.getElementById('ps-desc').value,
     tags:document.getElementById('ps-tags').value.split(',').map(t=>t.trim()).filter(Boolean)
   };
+  const mediaRoot=(document.getElementById('ps-media')?.value||'').trim();
+  if(mediaRoot!==(_psMeta.media_root||'')){
+    body.metadata={..._psMeta};
+    if(mediaRoot)body.metadata.media_root=mediaRoot;else delete body.metadata.media_root;
+  }
   await api('PATCH','/api/projects/'+slug,body);
   toast('Project saved','ok');
   setTimeout(()=>render(),200);
@@ -55,15 +162,69 @@ async function archiveProject(slug){
 
 // // ── Agents ──
 async function renderAgents(app){
-  const data=await api('GET','/api/agents');
+  if(!isAuthenticated()){
+    app.innerHTML='<div class="empty"><h3>🔒 Authentication required</h3><p>Masukkan API key owner di sidebar untuk melihat dan mengelola Agents &amp; API Keys.</p></div>';
+    return;
+  }
+  const [data,keysData]=await Promise.all([
+    api('GET','/api/agents'),
+    api('GET','/api/auth/keys')
+  ]);
   const agents=data?.agents||[];
-  let h=`<div style="padding:24px 24px 0;display:flex;justify-content:space-between;align-items:center"><h2 style="font-size:18px;font-weight:600">🤖 Agents</h2>${isAuthenticated()?'<button class="btn btn-p btn-sm" onclick="showNewAgent()">+ Register Agent</button>':''}</div>`;
+  const allKeys=keysData?.keys||[];
+  const keysByAgent={};
+  allKeys.forEach(k=>{
+    const ag=(k.agent||'').trim().toLowerCase()||'owner';
+    if(!keysByAgent[ag])keysByAgent[ag]=[];
+    keysByAgent[ag].push(k);
+  });
+  let h=`<div style="padding:24px 24px 0;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <div>
+      <h2 style="font-size:18px;font-weight:600;margin:0">🤖 Agents &amp; API Keys</h2>
+      <p style="font-size:12px;color:var(--t2);margin:4px 0 0">Setiap agent punya API key sendiri — saat agent chat/update task pakai key-nya, identitas otomatis terkunci ke Agent ID-nya (bukan <code>owner</code>).</p>
+    </div>
+    <button class="btn btn-p btn-sm" onclick="showNewAgent()">+ Register Agent</button>
+  </div>`;
   h+=`<div class="agents-grid">`;
   if(!agents.length)h+=`<div class="empty" style="grid-column:1/-1"><div class="empty-icon">🤖</div><h3>No agents registered</h3><p>Register an agent to start assigning tasks</p></div>`;
   agents.forEach(a=>{
+    const aKeys=keysByAgent[a.id]||[];
+    const keysHtml=aKeys.length?aKeys.map(k=>{
+      const status=k.is_active?'<span style="color:#22c55e">● Active</span>':(k.grace_until?'<span style="color:#f59e0b">● Grace</span>':'<span style="color:#6b7280">● Off</span>');
+      const masked=k.id.slice(0,4)+'…'+k.id.slice(-4);
+      const isLegacyOwner=a.id==='owner'&&!k.agent;
+      return`<div class="agent-key-row">
+        <div class="agent-key-meta">
+          <div class="agent-key-label">${esc(k.label)} <span style="font-size:11px;color:var(--t2);font-family:monospace">${masked}</span>${isLegacyOwner?' <span style="font-size:10px;color:var(--t2)">(default)</span>':''}</div>
+          <div class="agent-key-sub">${status}${k.last_used_at?' · Used '+fmtTime(k.last_used_at):' · Never used'}</div>
+        </div>
+        <div class="agent-key-actions">
+          ${k.is_active?`<button class="btn btn-s btn-sm" title="Deactivate key" onclick="agentDeactivateKey('${k.id}')">Off</button>`:`<button class="btn btn-s btn-sm" title="Activate key" onclick="agentActivateKey('${k.id}')">On</button>`}
+          <button class="btn btn-d btn-sm" title="Delete key" onclick="agentDeleteKey('${k.id}')">🗑</button>
+        </div>
+      </div>`;
+    }).join(''):`<div class="agent-key-empty">Belum ada key khusus. Klik Generate Key untuk membuat key milik <code>${esc(a.id)}</code>.</div>`;
     h+=`<div class="agent-card">
-      <div class="agent-card-hdr"><div class="agent-avatar" style="background:${a.color||'var(--bg3)'}">${a.avatar||'🤖'}</div><div><div class="agent-name">${esc(a.name||a.id)}</div><div class="agent-role">${esc(a.role||'Agent')}</div></div></div>
+      <div class="agent-card-hdr">
+        <div class="agent-avatar" style="background:${a.color||'var(--bg3)'}">${a.avatar||'🤖'}</div>
+        <div style="min-width:0;flex:1">
+          <div class="agent-name">${esc(a.name||a.id)}</div>
+          <div class="agent-role">${esc(a.role||'Agent')}</div>
+          <div class="agent-id-row">
+            <span>ID:</span>
+            <code class="agent-id-code">${esc(a.id)}</code>
+            <button class="agent-copy-btn" onclick="copyText('${esc(a.id)}','Agent ID copied!')">📋 Copy ID</button>
+          </div>
+        </div>
+      </div>
       <div class="agent-wl" id="wl-${a.id}">Loading…</div>
+      <div class="agent-keys-box">
+        <div class="agent-keys-hdr">
+          <span>🔑 API Keys (${aKeys.filter(k=>k.is_active).length} active)</span>
+          <button class="btn btn-p btn-sm" onclick="generateAgentKey('${esc(a.id)}','${esc(a.name||a.id)}')">+ Generate Key</button>
+        </div>
+        ${keysHtml}
+      </div>
     </div>`;
   });
   h+=`</div>`;
@@ -77,8 +238,57 @@ async function renderAgents(app){
     if(wl.total)parts.push(`Total: ${wl.total}`);
     if(wl.completed)parts.push(`Done: ${wl.completed}`);
     if(wl.active_projects?.length)parts.push(`Projects: ${wl.active_projects.map(p=>p.name||p).join(', ')}`);
-    el.innerHTML=parts.map(p=>`<span>${p}</span>`).join('');
+    el.innerHTML=parts.length?parts.map(p=>`<span>${p}</span>`).join(''):'<span style="color:var(--t2)">No tasks assigned</span>';
   });
+}
+function copyText(text,msg){
+  navigator.clipboard.writeText(text).then(()=>toast(msg||'Copied!','ok')).catch(()=>toast('Copy failed','err'));
+}
+async function generateAgentKey(agentId,agentName){
+  const data=await api('POST','/api/auth/keys',{agent:agentId,label:agentId+'-key'});
+  if(!data){toast('Failed to generate key','err');return}
+  const baseUrl=location.origin;
+  const handover=`AgentBoard Credentials for ${agentName} (${agentId})\nBase URL: ${baseUrl}\nAgent ID: ${agentId}\nAPI Key: ${data.key}\nHeader: Authorization: Bearer ${data.key}\n(Identitas X-Actor otomatis terkunci ke "${agentId}")`;
+  window._lastHandover=handover;
+  openModal(`<h3>🔑 New API Key — ${esc(agentName)}</h3>
+    <div class="form-group">
+      <label>Agent ID</label>
+      <div style="display:flex;gap:8px">
+        <input value="${esc(agentId)}" readonly style="font-family:monospace;font-size:13px;flex:1">
+        <button class="btn btn-s btn-sm" onclick="copyText('${esc(agentId)}','Agent ID copied!')">📋 Copy ID</button>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>API Key (simpan sekarang — hanya tampil sekali!)</label>
+      <div style="display:flex;gap:8px">
+        <input id="new-agent-key-raw" value="${esc(data.key)}" readonly style="font-family:monospace;font-size:13px;flex:1">
+        <button class="btn btn-s btn-sm" onclick="copyText(document.getElementById('new-agent-key-raw').value,'API Key copied!')">📋 Copy Key</button>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>Siap kirim ke agent (copas langsung)</label>
+      <textarea readonly rows="5" style="font-family:monospace;font-size:12px;width:100%">${esc(handover)}</textarea>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button class="btn btn-s" onclick="copyText(window._lastHandover,'Handover snippet copied!')">📋 Copy Handover</button>
+      <button class="btn btn-p" onclick="closeModal();render()">Done</button>
+    </div>`);
+}
+async function agentDeactivateKey(id){
+  const grace=prompt('Grace period in minutes (blank = 0, key stops immediately):','0');
+  if(grace===null)return;
+  const mins=grace?parseInt(grace):0;
+  await api('PATCH','/api/auth/keys/'+id,{deactivate:true,grace_minutes:mins});
+  toast('Key deactivated','ok');render();
+}
+async function agentActivateKey(id){
+  await api('PATCH','/api/auth/keys/'+id,{is_active:true});
+  toast('Key activated','ok');render();
+}
+async function agentDeleteKey(id){
+  if(!confirm('Permanently delete this API key? This cannot be undone.'))return;
+  await api('DELETE','/api/auth/keys/'+id);
+  toast('Key deleted','ok');render();
 }
 function showNewAgent(){
   openModal(`<h3>Register Agent</h3>
@@ -133,21 +343,26 @@ async function loadKeys(){
   el.innerHTML=data.keys.map(k=>{
     const status=k.is_active?'<span style="color:#22c55e">● Active</span>':(k.grace_until?'<span style="color:#f59e0b">● Grace Period</span>':'<span style="color:#6b7280">● Inactive</span>');
     const masked=k.id.slice(0,4)+'****'+k.id.slice(-4);
+    const agBadge=k.agent?`<span class="key-agent-badge${k.agent==='owner'?' owner':''}">🤖 ${esc(k.agent)}</span>`:`<span class="key-agent-badge owner">👑 owner</span>`;
     return`<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--bd)">
-      <div><div style="font-size:13px;font-weight:500">${esc(k.label)} <span style="font-size:11px;color:var(--t2)">${masked}</span></div><div style="font-size:11px;color:var(--t2)">${status} · Created ${fmtTime(k.created_at)}${k.last_used_at?' · Used '+fmtTime(k.last_used_at):''}</div></div>
+      <div><div style="font-size:13px;font-weight:500">${esc(k.label)} <span style="font-size:11px;color:var(--t2)">${masked}</span>${agBadge}</div><div style="font-size:11px;color:var(--t2)">${status} · Created ${fmtTime(k.created_at)}${k.last_used_at?' · Used '+fmtTime(k.last_used_at):''}</div></div>
       <div style="display:flex;gap:4px">${k.is_active?`<button class="btn btn-s btn-sm" onclick="deactivateKey('${k.id}')">Deactivate</button>`:`<button class="btn btn-s btn-sm" onclick="activateKey('${k.id}')">Activate</button>`}<button class="btn btn-d btn-sm" onclick="deleteKey('${k.id}')">Delete</button></div>
     </div>`;
   }).join('');
 }
 function showNewKeyModal(){
   openModal(`<h3>Generate API Key</h3>
-    <div class="form-group"><label>Label</label><input id="nk-label" placeholder="e.g. claude-code, ci-bot"></div>
+    <div class="form-group"><label>Label</label><input id="nk-label" placeholder="e.g. gatot-key, owner-browser"></div>
+    <div class="form-group"><label>Bind to Agent ID <span style="font-weight:400;color:var(--t2)">(kosongkan = owner key)</span></label><input id="nk-agent" placeholder="e.g. gatot, zcode, antigravity"></div>
     <p style="font-size:12px;color:var(--t2);margin-bottom:12px">The raw key will be shown <strong>once</strong> after creation. Save it securely.</p>
     <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-s" onclick="closeModal()">Cancel</button><button class="btn btn-p" onclick="createKey()">Generate</button></div>`);
 }
 async function createKey(){
-  const label=document.getElementById('nk-label').value.trim()||'generated';
-  const data=await api('POST','/api/auth/keys',{label});
+  const agent=(document.getElementById('nk-agent')?.value||'').trim().toLowerCase();
+  const label=document.getElementById('nk-label').value.trim()||(agent?agent+'-key':'generated');
+  const payload={label};
+  if(agent)payload.agent=agent;
+  const data=await api('POST','/api/auth/keys',payload);
   if(!data){toast('Failed to create key','err');return}
   closeModal();
   openModal(`<h3>🔑 New API Key</h3>

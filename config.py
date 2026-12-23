@@ -50,6 +50,7 @@ DEFAULTS = {
             "/api/stats/public",
             "/api/search",
             "/api/discussions",
+            "/api/attachments",
         ],
     },
     "features": {
@@ -60,6 +61,20 @@ DEFAULTS = {
         "enabled": False,
         "timeout": 5,
         "agent_ports": {},
+    },
+    "notifications": {
+        # Owner notifications — see notifier.py. Telegram becomes active as soon
+        # as a bot token and chat id are set (env / .env preferred for the token).
+        "public_url": "",            # base URL for dashboard links in messages
+        "ignore_actors": ["owner"],  # never notify about these actors' own actions
+        "telegram": {
+            "enabled": True,
+            "bot_token": "",         # prefer AGENTBOARD_TELEGRAM_TOKEN
+            "chat_id": "",           # prefer AGENTBOARD_TELEGRAM_CHAT_ID
+            "events": ["task.status", "task.comment", "plan.created", "discussion.closed"],
+            "task_statuses": [],     # [] = stages flagged "approval"; ["*"] = every stage
+            "timeout": 30,           # seconds; sending runs off the request thread
+        },
     },
     "analytics": {
         "interval_seconds": 300,

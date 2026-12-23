@@ -3,6 +3,8 @@
 Sends async notifications to agent gateways when tasks or discussions change.
 Uses Python stdlib only (urllib.request + threading).
 
+Owner notifications (Telegram) are fired from the same hooks — see notifier.py.
+
 Events:
     task.created    — new task created with assignee
     task.assigned   — task reassigned to different agent
@@ -25,6 +27,8 @@ import os
 import threading
 import urllib.error
 import urllib.request
+
+import notifier
 from config import get_config
 
 logger = logging.getLogger(__name__)
@@ -214,6 +218,7 @@ def _utc_now() -> str:
 
 def on_task_created(task: dict, actor: str, project_slug: str):
     """Fire webhook when a task is created with an assignee."""
+    notifier.task_created(task, actor, project_slug)
     if task.get("assignee"):
         notify_agent(task["assignee"], "task.created", {
             "task_id": task["id"],
@@ -247,6 +252,7 @@ def on_task_assigned(task: dict, old_assignee: str, new_assignee: str,
 def on_task_status_changed(task: dict, old_status: str, new_status: str,
                            actor: str, project_slug: str):
     """Fire webhook when a task status changes."""
+    notifier.task_status_changed(task, old_status, new_status, actor, project_slug)
     # Determine the most relevant event name
     event = "task.status"
     if (old_status, new_status) == ("proposed", "todo"):
@@ -273,6 +279,7 @@ def on_task_status_changed(task: dict, old_status: str, new_status: str,
 def on_task_comment(task: dict, comment_author: str, comment_text: str,
                     project_slug: str):
     """Fire webhook when a comment is added to a task."""
+    notifier.task_comment(task, comment_author, comment_text, project_slug)
     payload = {
         "task_id": task["id"],
         "title": task["title"],
@@ -292,6 +299,7 @@ def on_task_comment(task: dict, comment_author: str, comment_text: str,
 
 def on_discussion_created(discussion: dict, actor: str):
     """Fire webhook to all participants when a new discussion is created."""
+    notifier.discussion_created(discussion, actor)
     participants = discussion.get("participants", [])
     if isinstance(participants, str):
         try:
@@ -362,6 +370,7 @@ def on_discussion_feedback(discussion: dict, feedback: dict, actor: str):
 
 def on_discussion_closed(discussion: dict, actor: str):
     """Fire webhook to all participants when a discussion is closed or reaches consensus."""
+    notifier.discussion_closed(discussion, actor)
     participants = discussion.get("participants", [])
     if isinstance(participants, str):
         try:
@@ -394,6 +403,7 @@ def on_discussion_closed(discussion: dict, actor: str):
 
 def on_plan_created(plan: dict, actor: str, project_slug: str):
     """Fire webhook when a plan is created (status=proposed)."""
+    notifier.plan_created(plan, actor, project_slug)
     payload = {
         "plan_id": plan["id"],
         "description": plan.get("description", "")[:200],
@@ -408,8 +418,9 @@ def on_plan_created(plan: dict, actor: str, project_slug: str):
 
 
 def on_plan_status_changed(plan: dict, old_status: str, new_status: str,
-                            project_slug: str):
+                            project_slug: str, actor: str = ""):
     """Fire webhook when a plan status changes (approve/reject/execute/complete)."""
+    notifier.plan_status_changed(plan, old_status, new_status, project_slug, actor)
     payload = {
         "plan_id": plan["id"],
         "old_status": old_status,

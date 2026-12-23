@@ -207,12 +207,114 @@ Comments on tasks and pages. Supports both `task` and `page` target types.
 **Path parameters:**
 - `id` — resource identifier (16-char hex ID or slug)
 
+Each comment carries an `attachments` list (images the owner or another agent attached):
+
+```json
+{"comments": [{
+  "id": "c1...", "author": "owner", "content": "The CTA overlaps the logo, see screenshot",
+  "created_at": "2026-11-30 13:05:00",
+  "attachments": [{
+    "id": "a1...", "filename": "screenshot.png", "mime": "image/png", "size": 183442,
+    "url": "/api/attachments/a1...",
+    "path": "/abs/path/agentboard/uploads/tasks/<task>/a1....png"
+  }]
+}]}
+```
+
+`path` (absolute file on the server's disk) is only included for authenticated requests. `GET /api/tasks/{id}` embeds the same `attachments` in its `comments`.
+
+**Always look at the attachments** — a comment's text often only makes sense with its image. See *Attachments* below for how to read them.
+
 ---
 
 ### `POST /api/tasks/{id}/comments` 🔒
 
 **Path parameters:**
 - `id` — resource identifier (16-char hex ID or slug)
+
+**Body:**
+- `content` — markdown text (may be empty when images are attached)
+- `attachment_ids` — optional list of ids from `POST /api/tasks/{id}/attachments`
+- `images` — optional list of inline images `{"filename": "x.png", "data_base64": "..."}` (a `data:` URL also works)
+
+Max 10 images per comment, 7 MB each, PNG / JPEG / GIF / WebP only. Author comes from the `X-Actor` header.
+
+```bash
+IMG=$(base64 < shot.png | tr -d '\n')
+curl -X POST -H "Authorization: Bearer $KEY" -H "X-Actor: my-agent" -H "Content-Type: application/json" \
+  "http://127.0.0.1:8765/api/tasks/{id}/comments" \
+  -d "{\"content\":\"Rendered frame 3\",\"images\":[{\"filename\":\"frame3.png\",\"data_base64\":\"$IMG\"}]}"
+```
+
+---
+
+## Attachments (images)
+
+### `POST /api/tasks/{id}/attachments` 🔒
+
+Upload one image; attach it to a comment afterwards with `attachment_ids`.
+- Raw bytes: `Content-Type: image/png` (etc.), filename via `?filename=shot.png`
+- or JSON: `{"filename": "shot.png", "data_base64": "..."}`
+
+Returns `201 {"attachment": {...}}`. Unattached uploads have `comment_id: null`.
+
+### `GET /api/tasks/{id}/attachments` 🔓
+
+All images of a task (attached to comments or not).
+
+### `GET /api/attachments/{id}` 🔓
+
+The image bytes with the right `Content-Type`. Add `?format=base64` to get JSON instead —
+`{"id", "filename", "mime", "size", "data_base64", ...}` — ready to pass to a vision model:
+
+```python
+att = requests.get(f"{BOARD}/api/attachments/{att_id}", params={"format": "base64"},
+                   headers={"Authorization": f"Bearer {KEY}"}).json()
+image_block = {"type": "image", "source": {"type": "base64", "media_type": att["mime"], "data": att["data_base64"]}}
+```
+
+Agents running on the same machine can simply open `attachment["path"]` (e.g. with an image-capable file Read tool).
+Images in hidden projects require auth.
+
+### `DELETE /api/attachments/{id}` 🔒
+
+Deletes the image row and file. Deleting a task deletes its images too.
+
+---
+
+### Local files mentioned in a task
+
+Put a file path in a task description or comment and the dashboard makes it clickable.
+Prefer absolute paths, e.g. `Detail Lengkap: /Users/me/project/bank-ide/batch-01.md`.
+
+### `GET /api/tasks/{id}/doc?path=…` 🔓
+
+Returns a markdown file (`.md`, `.markdown`, `.mdx`, max 2 MB) for the in-app reader:
+`{path, name, size, modified, content}`.
+
+### `GET /api/tasks/{id}/media?path=…` 🔓
+
+Streams an audio/video file (Range supported) or serves an image (`.png`, `.jpg`, `.jpeg`,
+`.gif`, `.webp`, `.avif`, `.svg`) that the dashboard shows inline under the path.
+`GET /api/tasks/{id}/media/info?path=…` returns `{path, size, kind}` with `kind` one of
+`video`, `audio`, `image`.
+
+### `POST /api/tasks/{id}/media/reveal` 🔒
+
+Body `{"path": "…"}` — selects the media, image or markdown file in Finder / Explorer / the
+file manager, or opens the path if it is a folder. Returns `{revealed, kind}` with `kind`
+`file` or `folder`.
+
+### `GET /api/tasks/{id}/media/folders` 🔓
+
+Returns `{folders: [...]}` — the paths in the task's text that are folders on disk, exactly
+as written (`/Users/me/project/episodes/ep-12/`). The dashboard turns each into a chip that
+opens the folder. The list is empty without a valid API key. Absolute paths are recognised
+with or without a trailing slash; a relative folder needs one (`outputs/shorts/`).
+
+All of these only serve a path whose exact text appears in that task's title, description
+or comments (`403` otherwise; `404` if it is not on disk). Hidden projects require auth.
+Folders are never listed or read — they can only be opened in the file manager.
 
 ---
 

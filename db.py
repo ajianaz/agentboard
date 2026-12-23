@@ -18,7 +18,7 @@ from config import get_config
 
 DB_PATH = None  # set on first get_db() call
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 16
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -593,6 +593,36 @@ ALTER TABLE plans ADD COLUMN step_results TEXT DEFAULT '[]';
         14: """-- Schema v14: git_branch column for branch-per-task tracking
 ALTER TABLE tasks ADD COLUMN git_branch TEXT DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_tasks_git_branch ON tasks(git_branch);
+    """,
+        15: """-- Schema v15: image attachments on comments (files live in uploads/ next to the DB)
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(8)))),
+    target_type TEXT NOT NULL DEFAULT 'task',
+    target_id TEXT NOT NULL,
+    comment_id TEXT REFERENCES comments(id) ON DELETE SET NULL,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    storage_path TEXT NOT NULL,
+    created_by TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_target ON attachments(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_comment ON attachments(comment_id);
+    """,
+        16: """-- Schema v16: when a task entered its current stage (board shows newest arrivals first)
+ALTER TABLE tasks ADD COLUMN status_changed_at TEXT;
+-- Backfill from the activity log: latest transition into the task's current status.
+UPDATE tasks SET status_changed_at = (
+    SELECT MAX(a.created_at) FROM activity a
+    WHERE a.target_type = 'task' AND a.target_id = tasks.id
+      AND CASE WHEN json_valid(a.detail) THEN json_extract(a.detail, '$.to') END = tasks.status
+);
+-- Every writer (API, webhooks, import) changes status with an UPDATE; stamp it here once.
+CREATE TRIGGER IF NOT EXISTS tasks_status_changed AFTER UPDATE OF status ON tasks
+WHEN new.status IS NOT old.status BEGIN
+    UPDATE tasks SET status_changed_at = datetime('now') WHERE id = new.id;
+END;
     """,
     }
     for ver in range(from_ver + 1, to_ver + 1):
